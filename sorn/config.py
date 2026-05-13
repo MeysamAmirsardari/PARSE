@@ -125,6 +125,36 @@ class SornParams:
     enable_std: bool = False
     std_params: Optional[STDParams] = None
 
+    # --- Dual-Pool Inhibitory Architecture (Schulz 2021 / Vogels 2011) ---
+    # When enabled, the inhibitory population is split into two functional
+    # pools:
+    #   • Global pool : dense + static W_EI/W_IE   (blanket inhibition)
+    #   • Local pool  : channel-structured W_IE,
+    #                   plastic W_EI updated by symmetric iSTDP
+    # In this mode the iSTDP rule replaces IP for firing-rate homeostasis,
+    # so eta_ip is typically set to 0.
+    enable_dual_pool: bool = False
+    n_channels: int = 1                       # number of topographic groups
+    n_inhibitory_global: Optional[int] = None  # default → N_I // 2
+    w_ie_local_strength: float = 1.0          # row-sum target for W_IE_local
+
+    # Long-decay eligibility traces (used by both STDP and iSTDP when
+    # the dual-pool architecture is on). Bridges the silent gap between
+    # non-overlapping tones.
+    tau_trace_E: float = 200.0                # ms; excitatory eligibility
+    tau_trace_I: float = 200.0                # ms; inhibitory eligibility
+
+    # Slow inhibition (GABA_B-like) — local-pool I→E current decays
+    # gradually, so suppression persists across the inter-tone gap.
+    tau_m_I_slow: float = 150.0               # ms
+
+    # Symmetric iSTDP (Vogels et al. 2011)
+    enable_istdp: bool = False
+    eta_istdp: float = 1e-4
+    alpha_istdp: float = 0.1                  # target excitatory trace level
+    w_ei_max: float = 5.0                     # clip ceiling for W_EI_local
+    w_ei_local_init: float = 0.01             # initial mean W_EI_local entry
+
     # --- Synaptic normalisation ---
     sn_target: float = 1.0   # Target row-sum for W_EE (paper = 1.0)
 
@@ -182,10 +212,24 @@ class SornParams:
             raise ValueError(f"N_E must be ≥ 10, got {self.N_E}")
         if self._resolved_N_I < 1:
             raise ValueError(f"Resolved N_I must be ≥ 1, got {self._resolved_N_I}")
-        if not (0 < self.eta_stdp < 1):
-            raise ValueError(f"eta_stdp must be in (0, 1), got {self.eta_stdp}")
-        if not (0 < self.eta_ip < 1):
-            raise ValueError(f"eta_ip must be in (0, 1), got {self.eta_ip}")
+        if not (0 <= self.eta_stdp < 1):
+            raise ValueError(f"eta_stdp must be in [0, 1), got {self.eta_stdp}")
+        if not (0 <= self.eta_ip < 1):
+            raise ValueError(f"eta_ip must be in [0, 1), got {self.eta_ip}")
+        if self.enable_dual_pool:
+            if self.n_channels < 1:
+                raise ValueError(
+                    f"n_channels must be ≥ 1 when dual-pool is enabled, "
+                    f"got {self.n_channels}")
+            if self.tau_trace_E <= 0 or self.tau_trace_I <= 0:
+                raise ValueError("tau_trace_E/I must be > 0")
+            if self.tau_m_I_slow <= 0:
+                raise ValueError("tau_m_I_slow must be > 0")
+            if self.w_ei_max <= 0:
+                raise ValueError("w_ei_max must be > 0")
+            if self.enable_istdp and not (0 <= self.eta_istdp < 1):
+                raise ValueError(
+                    f"eta_istdp must be in [0, 1), got {self.eta_istdp}")
         if self.neuron_type not in ("binary", "lif"):
             raise ValueError(
                 f"neuron_type must be 'binary' or 'lif', got {self.neuron_type!r}"

@@ -38,7 +38,25 @@ class SORN:
     #  Construction
     # ──────────────────────────────────────────────────────────
 
-    def __init__(self, params: SornParams) -> None:
+    def __init__(
+        self,
+        params: SornParams,
+        channel_map: Optional[NDArray[np.int64]] = None,
+    ) -> None:
+        """Construct a SORN.
+
+        Parameters
+        ----------
+        params : SornParams
+            Hyper-parameters.
+        channel_map : ndarray of int, shape (N_E,), optional
+            Tonotopic assignment of excitatory neurons to channels (values
+            in ``[0, n_channels)``; ``-1`` marks "hidden" / off-map units).
+            Used by the dual-pool inhibitory architecture to wire the
+            structured ``W_IE_local`` (Excitatory channel k → Inhibitory
+            group k).  If omitted while ``enable_dual_pool`` is True a
+            contiguous block assignment is generated automatically.
+        """
         self.p = params
         self._rng = np.random.RandomState(params.seed)
 
@@ -48,11 +66,35 @@ class SORN:
         self.N_U: int = params.n_input
         self.H_IP: float = params.target_rate
 
-        # Weight matrices
-        self.W_EE: NDArray[np.float64] = np.empty(0)
+        # ── Dual-pool inhibitory split ─────────────────────────────
+        # When the architecture is off, N_I_global = N_I and
+        # N_I_local = 0, so the legacy code paths reduce to the
+        # original behaviour without any branching cost.
+        if params.enable_dual_pool:
+            n_glob = (params.n_inhibitory_global
+                      if params.n_inhibitory_global is not None
+                      else self.N_I // 2)
+            n_glob = max(1, min(n_glob, self.N_I - 1))
+        else:
+            n_glob = self.N_I
+        self.N_I_global: int = n_glob
+        self.N_I_local:  int = self.N_I - n_glob
+
+        # Resolve channel map
+        self.channel_map: NDArray[np.int64] = self._resolve_channel_map(channel_map)
+
+        # Weight matrices (legacy single-pool view)
+        self.W_EE:    NDArray[np.float64] = np.empty(0)
         self.mask_EE: NDArray[np.float64] = np.empty(0)
-        self.W_EI: NDArray[np.float64] = np.empty(0)
-        self.W_IE: NDArray[np.float64] = np.empty(0)
+        self.W_EI:    NDArray[np.float64] = np.empty(0)
+        self.W_IE:    NDArray[np.float64] = np.empty(0)
+
+        # Dual-pool weight matrices (only populated when enabled)
+        self.W_EI_global: NDArray[np.float64] = np.empty(0)  # (N_E, N_I_global)
+        self.W_IE_global: NDArray[np.float64] = np.empty(0)  # (N_I_global, N_E)
+        self.W_EI_local:  NDArray[np.float64] = np.empty(0)  # (N_E, N_I_local)
+        self.W_IE_local:  NDArray[np.float64] = np.empty(0)  # (N_I_local, N_E)
+        self.inh_local_group: NDArray[np.int64] = np.empty(0, dtype=np.int64)
 
         # Thresholds
         self.T_E: NDArray[np.float64] = np.empty(0)
@@ -60,18 +102,31 @@ class SORN:
 
         # State vectors
         self.x: NDArray[np.float64] = np.empty(0)      # excitatory
-        self.y: NDArray[np.float64] = np.empty(0)      # inhibitory
-        self.x_prev: NDArray[np.float64] = np.empty(0)  # for STDP
+        self.y: NDArray[np.float64] = np.empty(0)      # inhibitory (legacy concat)
+        self.y_global: NDArray[np.float64] = np.empty(0)
+        self.y_local:  NDArray[np.float64] = np.empty(0)
+        self.x_prev: NDArray[np.float64] = np.empty(0)  # for binary STDP
 
         # LIF state (allocated regardless of mode; only evolved when LIF)
         self.V_E: NDArray[np.float64] = np.empty(0)    # excitatory membrane
         self.V_I: NDArray[np.float64] = np.empty(0)    # inhibitory membrane
-        self.x_trace: NDArray[np.float64] = np.empty(0)  # pair-STDP trace
+        self.x_trace: NDArray[np.float64] = np.empty(0)  # legacy pair-STDP trace
+
+        # Long-decay eligibility traces (dual-pool mode)
+        self.x_trace_E: NDArray[np.float64] = np.empty(0)  # (N_E,)
+        self.y_trace_I: NDArray[np.float64] = np.empty(0)  # (N_I_local,)
+
+        # Slow inhibitory current onto E (GABA_B-like persistence)
+        self.I_slow_E: NDArray[np.float64] = np.empty(0)
 
         # Pre-computed exponential decay factors (LIF inner loop)
-        self.decay_E: float = float(np.exp(-self.p.dt / self.p.tau_m_E))
-        self.decay_I: float = float(np.exp(-self.p.dt / self.p.tau_m_I))
+        self.decay_E:     float = float(np.exp(-self.p.dt / self.p.tau_m_E))
+        self.decay_I:     float = float(np.exp(-self.p.dt / self.p.tau_m_I))
         self.decay_trace: float = float(np.exp(-self.p.dt / self.p.tau_trace))
+        # Dual-pool decays
+        self.decay_trace_E: float = float(np.exp(-self.p.dt / self.p.tau_trace_E))
+        self.decay_trace_I: float = float(np.exp(-self.p.dt / self.p.tau_trace_I))
+        self.decay_I_slow:  float = float(np.exp(-self.p.dt / self.p.tau_m_I_slow))
 
         # Simulation clock
         self.t: int = 0
@@ -92,12 +147,48 @@ class SORN:
     #  Initialisation (Paper §"Network definition")
     # ──────────────────────────────────────────────────────────
 
-    def _init_weights(self) -> None:
-        """Initialise W^{EE}, W^{EI}, W^{IE}.
+    def _resolve_channel_map(
+        self,
+        channel_map: Optional[NDArray[np.int64]],
+    ) -> NDArray[np.int64]:
+        """Return a length-N_E int array of channel indices, or -1 for hidden.
 
-        Paper: "The weight strengths are drawn from [0, 1] and
-        subsequently normalised such that the incoming connections
+        If the caller did not supply one and the dual-pool architecture
+        is enabled, fall back to a contiguous block assignment that
+        covers as much of the population as the channel count allows.
+        """
+        if channel_map is not None:
+            cm = np.asarray(channel_map, dtype=np.int64)
+            if cm.shape != (self.N_E,):
+                raise ValueError(
+                    f"channel_map shape {cm.shape} != (N_E={self.N_E},)")
+            return cm
+
+        cm = np.full(self.N_E, -1, dtype=np.int64)
+        if not self.p.enable_dual_pool:
+            return cm
+
+        n_ch = max(1, self.p.n_channels)
+        per = self.N_E // n_ch
+        for k in range(n_ch):
+            cm[k * per:(k + 1) * per] = k
+        # Any remainder stays as -1 (hidden / unmapped)
+        return cm
+
+    def _init_weights(self) -> None:
+        """Initialise W^{EE} and the inhibitory weight matrices.
+
+        Paper (single-pool): "The weight strengths are drawn from [0, 1]
+        and subsequently normalised such that the incoming connections
         to a neuron sum up to a constant value."
+
+        Dual-pool extension (Schulz 2021 / Vogels 2011):
+            • Global pool — dense W_EI_global / W_IE_global, both
+              row-normalised and held STATIC throughout learning.
+            • Local pool  — W_IE_local is topographic: inhibitory group
+              g receives input only from excitatory neurons in channel
+              g (strong, focal driver).  W_EI_local is small at init
+              and is the only matrix updated by iSTDP.
         """
         N_E, N_I, rng = self.N_E, self.N_I, self._rng
 
@@ -112,13 +203,70 @@ class SORN:
         self.W_EE = W * target / row_sums
         self.mask_EE = (self.W_EE > 0).astype(np.float64)
 
-        # --- W^{EI}: inhibitory → excitatory, all-to-all (N_E × N_I) ---
-        W = rng.rand(N_E, N_I)
-        self.W_EI = W / np.maximum(W.sum(axis=1, keepdims=True), 1e-12)
+        if self.p.enable_dual_pool:
+            self._init_weights_dual_pool()
+        else:
+            # --- W^{EI}: inhibitory → excitatory, all-to-all (N_E × N_I) ---
+            W = rng.rand(N_E, N_I)
+            self.W_EI = W / np.maximum(W.sum(axis=1, keepdims=True), 1e-12)
 
-        # --- W^{IE}: excitatory → inhibitory, all-to-all (N_I × N_E) ---
-        W = rng.rand(N_I, N_E)
-        self.W_IE = W / np.maximum(W.sum(axis=1, keepdims=True), 1e-12)
+            # --- W^{IE}: excitatory → inhibitory, all-to-all (N_I × N_E) ---
+            W = rng.rand(N_I, N_E)
+            self.W_IE = W / np.maximum(W.sum(axis=1, keepdims=True), 1e-12)
+
+    def _init_weights_dual_pool(self) -> None:
+        """Build the four (W_EI_global, W_IE_global, W_EI_local, W_IE_local)
+        matrices required by the dual-pool inhibitory architecture.
+
+        Layout convention: the legacy ``self.W_EI`` and ``self.W_IE``
+        views are kept as horizontal/vertical concatenations of
+        ``[global | local]`` so that diagnostic code that inspects the
+        single-pool weights (e.g. ``sorn.W_EI *= gain``) keeps working
+        — though only ``W_EI_local`` is plastic in this mode.
+        """
+        N_E, rng = self.N_E, self._rng
+        N_g, N_l = self.N_I_global, self.N_I_local
+        n_ch = max(1, self.p.n_channels)
+
+        # ── Global pool (DENSE, STATIC) ───────────────────────────
+        W = rng.rand(N_E, N_g)
+        self.W_EI_global = W / np.maximum(W.sum(axis=1, keepdims=True), 1e-12)
+        W = rng.rand(N_g, N_E)
+        self.W_IE_global = W / np.maximum(W.sum(axis=1, keepdims=True), 1e-12)
+
+        # ── Local pool ────────────────────────────────────────────
+        # Group assignment: round-robin so all channels are represented
+        # even when N_l is not a multiple of n_channels.
+        if N_l > 0:
+            self.inh_local_group = (np.arange(N_l) % n_ch).astype(np.int64)
+
+            # W_IE_local: inhibitory group g is driven ONLY by excitatory
+            # neurons assigned to channel g.  Strength is uniform across
+            # contributing presynaptic neurons (row-sum = w_ie_local_strength).
+            W_IE_loc = np.zeros((N_l, N_E), dtype=np.float64)
+            for ki in range(N_l):
+                g = int(self.inh_local_group[ki])
+                src = np.flatnonzero(self.channel_map == g)
+                if src.size == 0:
+                    continue
+                W_IE_loc[ki, src] = rng.rand(src.size)
+            row_sums = np.maximum(W_IE_loc.sum(axis=1, keepdims=True), 1e-12)
+            self.W_IE_local = W_IE_loc * self.p.w_ie_local_strength / row_sums
+
+            # W_EI_local: small positive init, will be shaped by iSTDP.
+            self.W_EI_local = (rng.rand(N_E, N_l)
+                               * self.p.w_ei_local_init).astype(np.float64)
+            np.clip(self.W_EI_local, 0.0, self.p.w_ei_max,
+                    out=self.W_EI_local)
+        else:
+            self.inh_local_group = np.empty(0, dtype=np.int64)
+            self.W_IE_local = np.zeros((0, N_E))
+            self.W_EI_local = np.zeros((N_E, 0))
+
+        # Legacy concatenated views (read-only — do not mutate in place
+        # in dual-pool mode; use the *_global / *_local matrices instead).
+        self.W_EI = np.concatenate([self.W_EI_global, self.W_EI_local], axis=1)
+        self.W_IE = np.concatenate([self.W_IE_global, self.W_IE_local], axis=0)
 
     def _init_thresholds(self) -> None:
         """Paper: T drawn from U[0, T_max]."""
@@ -128,6 +276,8 @@ class SORN:
     def _init_state(self) -> None:
         self.x = np.zeros(self.N_E, dtype=np.float64)
         self.y = np.zeros(self.N_I, dtype=np.float64)
+        self.y_global = np.zeros(self.N_I_global, dtype=np.float64)
+        self.y_local  = np.zeros(self.N_I_local,  dtype=np.float64)
         self.x_prev = np.zeros(self.N_E, dtype=np.float64)
         # Continuous membrane potentials (used only in LIF mode, but
         # always allocated so state_dict / compute_potential are safe).
@@ -135,6 +285,11 @@ class SORN:
         self.V_I = np.full(self.N_I, self.p.v_rest, dtype=np.float64)
         # Spike trace for pair-based STDP in LIF mode
         self.x_trace = np.zeros(self.N_E, dtype=np.float64)
+        # Long-decay eligibility traces & slow inhibitory current
+        # (only meaningfully evolved when enable_dual_pool is True).
+        self.x_trace_E = np.zeros(self.N_E, dtype=np.float64)
+        self.y_trace_I = np.zeros(self.N_I_local, dtype=np.float64)
+        self.I_slow_E  = np.zeros(self.N_E, dtype=np.float64)
 
     def _init_std(self) -> None:
         """Initialise multi-timescale short-term depression state.
@@ -211,10 +366,23 @@ class SORN:
         else:
             exc_recurrent = self.W_EE @ self.x
 
+        # ── Inhibitory drive onto E ───────────────────────────────
+        # Dual-pool: fast global blanket + slow local (GABA_B-like)
+        # current that decays with tau_m_I_slow so suppression
+        # persists across silent gaps between non-overlapping tones.
+        if self.p.enable_dual_pool:
+            inh_fast = self.W_EI_global @ self.y_global
+            self.I_slow_E *= self.decay_I_slow
+            if self.N_I_local > 0:
+                self.I_slow_E += self.W_EI_local @ self.y_local
+            inh_drive = inh_fast + self.I_slow_E
+        else:
+            inh_drive = self.W_EI @ self.y
+
         # Common synaptic drive onto the excitatory population.  In
         # binary mode this is a pre-threshold potential; in LIF mode it
         # is the per-step current injected into the membrane.
-        drive_E = exc_recurrent - self.W_EI @ self.y + u - ffi_boost
+        drive_E = exc_recurrent - inh_drive + u - ffi_boost
 
         # Biological stochasticity: independent Gaussian noise on each
         # neuron's membrane every time-step.  Breaks deterministic
@@ -253,6 +421,22 @@ class SORN:
 
         self.x = x_new
         self.y = y_new
+
+        # ── Split inhibitory output into the two pools (dual-pool) ──
+        if self.p.enable_dual_pool:
+            self.y_global = self.y[:self.N_I_global]
+            self.y_local  = self.y[self.N_I_global:]
+
+            # Long-decay eligibility traces.  Decay first, then add the
+            # spikes that just fired — same convention as the legacy
+            # x_trace path.  These traces drive both STDP and iSTDP and
+            # are what lets learning bridge the inter-tone silent gap.
+            self.x_trace_E *= self.decay_trace_E
+            self.x_trace_E += self.x
+            if self.N_I_local > 0:
+                self.y_trace_I *= self.decay_trace_I
+                self.y_trace_I += self.y_local
+
         self.t += 1
         return self.x, self.y
 
@@ -266,9 +450,16 @@ class SORN:
         vector x · x_avail, consistent with the forward dynamics.
         """
         if self.p.enable_std:
-            R = self.W_EE @ (self.x * self._std_x_avail) - self.W_EI @ self.y - self.T_E
+            exc = self.W_EE @ (self.x * self._std_x_avail)
         else:
-            R = self.W_EE @ self.x - self.W_EI @ self.y - self.T_E
+            exc = self.W_EE @ self.x
+
+        if self.p.enable_dual_pool:
+            inh = self.W_EI_global @ self.y_global + self.I_slow_E
+        else:
+            inh = self.W_EI @ self.y
+
+        R = exc - inh - self.T_E
         return (R > 0).astype(np.float64)
 
     # ──────────────────────────────────────────────────────────
@@ -343,7 +534,22 @@ class SORN:
 
         Weights are clipped to [0, ∞) after either update.
         """
-        if self.p.neuron_type == "lif":
+        if self.p.eta_stdp == 0.0:
+            return
+
+        if self.p.enable_dual_pool:
+            # Trace-based asymmetric STDP using the long-decay
+            # eligibility trace (tau_trace_E ≈ 200 ms).  The trace was
+            # already advanced inside `update`, so it currently holds
+            # the post-spike value at time t.  Using a slow trace lets
+            # potentiation/depression bridge the inter-tone silent gap.
+            tr = self.x_trace_E
+            dW = self.p.eta_stdp * (
+                np.outer(self.x, tr) - np.outer(tr, self.x)
+            )
+            self.W_EE += dW * self.mask_EE
+            np.maximum(self.W_EE, 0.0, out=self.W_EE)
+        elif self.p.neuron_type == "lif":
             # Decay the pair trace one step (dt has already elapsed)
             self.x_trace *= self.decay_trace
             dW = self.p.eta_stdp * (
@@ -360,6 +566,55 @@ class SORN:
             )
             self.W_EE += dW * self.mask_EE
             np.maximum(self.W_EE, 0.0, out=self.W_EE)
+
+    def apply_istdp(self) -> None:
+        """Symmetric inhibitory STDP on W^{EI}_local (Vogels et al. 2011).
+
+        Update rule (matrix form, vectorised):
+
+            ΔW_{EI,local}[i, k] =  η_iSTDP · y_local[k] · (x_trace_E[i] − α)
+                                 + η_iSTDP · x[i]      ·  y_trace_I[k]
+
+        The first term is the canonical Vogels rule: whenever an
+        inhibitory neuron k fires, every excitatory partner i it
+        targets has its inhibitory weight pushed up if i was recently
+        active above the target rate (x_trace_E[i] > α) and pulled
+        down otherwise — driving each E neuron's mean trace toward α
+        (firing-rate homeostasis without IP).
+
+        The second term is the symmetric, "post-then-pre" partner that
+        rewards inhibition that arrived just before an excitatory
+        spike, completing the symmetric pair the rule is named for.
+
+        Both terms operate on the LONG-decay eligibility traces, so
+        learning persists across the silent gap between non-overlapping
+        tones — exactly the regime motivating the refactor.
+
+        W_EI_local is clipped to ``[0, w_ei_max]`` after the update.
+        """
+        if not self.p.enable_dual_pool:
+            return
+        if not self.p.enable_istdp:
+            return
+        if self.N_I_local == 0 or self.p.eta_istdp == 0.0:
+            return
+
+        eta   = self.p.eta_istdp
+        alpha = self.p.alpha_istdp
+
+        # Term 1: post-synaptic (E) trace gates the inhibitory spike.
+        #   shape (N_E, 1) · (1, N_I_local) → (N_E, N_I_local)
+        dW = eta * np.outer(self.x_trace_E - alpha, self.y_local)
+        # Term 2: symmetric partner.
+        dW += eta * np.outer(self.x, self.y_trace_I)
+
+        self.W_EI_local += dW
+        np.clip(self.W_EI_local, 0.0, self.p.w_ei_max, out=self.W_EI_local)
+
+        # Refresh the legacy concatenated view so external diagnostics
+        # see the up-to-date matrix (same backing data, cheap rebuild).
+        self.W_EI = np.concatenate(
+            [self.W_EI_global, self.W_EI_local], axis=1)
 
     def apply_sn(self) -> None:
         """Synaptic normalisation on W^{EE} — Eq. (6).
@@ -434,9 +689,15 @@ class SORN:
     def plasticity_step(self) -> None:
         """Apply all plasticity rules in the canonical order.
 
-        Order: STDP → SN → IP → SP  (paper §"Plasticity mechanisms").
+        Order: STDP → iSTDP → SN → IP → SP
+
+        iSTDP is interleaved between excitatory STDP and synaptic
+        normalisation so the two Hebbian rules see the same network
+        snapshot.  When ``enable_dual_pool`` / ``enable_istdp`` is off
+        ``apply_istdp`` is a no-op, preserving the original 2009 order.
         """
         self.apply_stdp()
+        self.apply_istdp()
         self.apply_sn()
         self.apply_ip()
         self.apply_sp()
@@ -530,6 +791,19 @@ class SORN:
         if self.p.enable_std and self._std_D is not None:
             d["std_D"] = self._std_D.copy()
             d["std_x_avail"] = self._std_x_avail.copy()
+        # Persist dual-pool state
+        if self.p.enable_dual_pool:
+            d["W_EI_global"] = self.W_EI_global.copy()
+            d["W_IE_global"] = self.W_IE_global.copy()
+            d["W_EI_local"]  = self.W_EI_local.copy()
+            d["W_IE_local"]  = self.W_IE_local.copy()
+            d["inh_local_group"] = self.inh_local_group.copy()
+            d["channel_map"] = self.channel_map.copy()
+            d["x_trace_E"]   = self.x_trace_E.copy()
+            d["y_trace_I"]   = self.y_trace_I.copy()
+            d["I_slow_E"]    = self.I_slow_E.copy()
+            d["y_global"]    = self.y_global.copy()
+            d["y_local"]     = self.y_local.copy()
         return d
 
     def load_state_dict(self, state: Dict[str, object]) -> None:
@@ -555,6 +829,19 @@ class SORN:
         if self.p.enable_std and "std_D" in state:
             self._std_D = state["std_D"].copy()
             self._std_x_avail = state["std_x_avail"].copy()
+        # Restore dual-pool state if present
+        if self.p.enable_dual_pool and "W_EI_local" in state:
+            self.W_EI_global = state["W_EI_global"].copy()
+            self.W_IE_global = state["W_IE_global"].copy()
+            self.W_EI_local  = state["W_EI_local"].copy()
+            self.W_IE_local  = state["W_IE_local"].copy()
+            self.inh_local_group = state["inh_local_group"].copy()
+            self.channel_map = state["channel_map"].copy()
+            self.x_trace_E   = state["x_trace_E"].copy()
+            self.y_trace_I   = state["y_trace_I"].copy()
+            self.I_slow_E    = state["I_slow_E"].copy()
+            self.y_global    = state["y_global"].copy()
+            self.y_local     = state["y_local"].copy()
 
     def save_checkpoint(self, path: Union[str, Path]) -> Path:
         """Persist the full network state to disk as a ``.pkl`` file.
